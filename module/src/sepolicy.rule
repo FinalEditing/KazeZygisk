@@ -20,6 +20,8 @@ allow zygote unlabeled file {read open}
 allow zygote zygote capability sys_chroot
 allow zygote su dir search
 allow zygote su {lnk_file file} read
+allow zygote ksu dir search
+allow zygote ksu {lnk_file file} read
 
 allow zygote zygote process execmem
 allow system_server system_server process execmem
@@ -28,8 +30,10 @@ allow zygote appdomain_tmpfs file *
 allow domain tmpfs file {open getattr map read execute}
 allow zygote magisk memfd_file {getattr read write map execute}
 allow zygote su memfd_file {getattr read write map execute}
+allow zygote ksu memfd_file {getattr read write map execute}
 allow domain magisk memfd_file {getattr read write map execute}
 allow domain su memfd_file {getattr read write map execute}
+allow domain ksu memfd_file {getattr read write map execute}
 allow zygote proc file *
 allow zygote nsfs file *
 
@@ -44,6 +48,7 @@ allow zygote nsfs file *
 allow system_server tmpfs file {getattr read write map execute}
 allow system_server magisk memfd_file {getattr read write map execute}
 allow system_server su memfd_file {getattr read write map execute}
+allow system_server ksu memfd_file {getattr read write map execute}
 
 # The JIT cache the injected library creates for itself is labelled after its creator, so
 # in system_server it is system_server_tmpfs rather than the tmpfs above.

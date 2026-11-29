@@ -168,7 +168,10 @@ std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round) {
     for (const auto& info : mount_infos) {
         const bool should_unmount =
             starts_with(info.root, "/adb/modules") ||
-            starts_with(info.target, "/data/adb/modules") || 
+            starts_with(info.root, "/adb/ksu/kaze_mount") ||
+            starts_with(info.target, "/data/adb/modules") ||
+            starts_with(info.target, "/data/adb/ksu/kaze_mount") ||
+            (info.fs_options.find("/data/adb/") != std::string::npos) ||
             (info.source == mount_source_name) ||
             (!kernel_su_module_source.empty() && info.source == kernel_su_module_source);
 

@@ -12,10 +12,9 @@ use rustix::net::{
     AddressFamily, SendFlags, SocketAddrUnix, SocketType, bind, connect, listen, sendto, socket,
 };
 use rustix::thread as rustix_thread;
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::Command;
 use std::{
     fs,
     io::{Read, Write},
@@ -179,15 +178,32 @@ pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
     let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
     bind(&socket, &addr)?;
     listen(&socket, 10)?; // Backlog of 10
-    // Label the socket so the zygote domain may connect on enforcing-SELinux devices.
-    Command::new("chcon")
-        .arg("u:object_r:zygisk_file:s0")
-        .arg(path)
-        .status()?;
+    // Label the socket directly via lsetxattr so the zygote domain may connect on
+    // enforcing-SELinux devices without depending on an external `chcon` binary/PATH.
+    let c_path = CString::new(path)?;
+    let attr = CString::new("security.selinux")?;
+    let ctx = CString::new("u:object_r:zygisk_file:s0")?;
+    let ctx_bytes = ctx.as_bytes_with_nul();
+    let ret = unsafe {
+        libc::lsetxattr(
+            c_path.as_ptr(),
+            attr.as_ptr(),
+            ctx_bytes.as_ptr() as *const c_void,
+            ctx_bytes.len(),
+            0,
+        )
+    };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        log::warn!("lsetxattr(security.selinux) on {path} failed: {err}");
+    }
     // Open by DAC, so a late-injected system_server can reach the socket as uid 1000.
     // This is not the gate: access is controlled by the `zygisk_file` label above on an
     // enforcing device, and by the per-action SO_PEERCRED checks in `handle_connection`.
-    Command::new("chmod").arg("777").arg(path).status()?;
+    let chmod_ret = unsafe { libc::chmod(c_path.as_ptr(), 0o777) };
+    if chmod_ret != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     Ok(UnixListener::from(socket))
 }
 

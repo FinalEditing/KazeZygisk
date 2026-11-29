@@ -206,9 +206,16 @@ impl MountNamespaceManager {
         for info in mount_infos {
             let path_str = info.mount_point.to_str().unwrap_or("");
             let mount_source_str = info.mount_source.as_deref();
+            let has_adb_super_opt = info.super_options.iter().any(|(k, v)| {
+                k.contains("/data/adb/")
+                    || v.as_deref().map_or(false, |val| val.contains("/data/adb/"))
+            });
 
             let should_unmount = info.root.starts_with("/adb/modules")
+                || info.root.starts_with("/adb/ksu/kaze_mount")
                 || path_str.starts_with("/data/adb/modules")
+                || path_str.starts_with("/data/adb/ksu/kaze_mount")
+                || has_adb_super_opt
                 || mount_source_str.map_or(false, |source| root_sources.contains(&source))
                 || (ksu_module_source.is_some() && info.mount_source == ksu_module_source);
 
