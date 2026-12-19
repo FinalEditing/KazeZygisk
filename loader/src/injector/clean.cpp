@@ -562,6 +562,14 @@ int spoof_virtual_maps(const char *path_substr, bool private_only, bool clear_wr
 }
 
 
+static char g_module_memfd_alias[64] = "";
+
+void set_module_memfd_alias(const char *alias) {
+    if (alias == nullptr || alias[0] == '\0') return;
+    strncpy(g_module_memfd_alias, alias, sizeof(g_module_memfd_alias) - 1);
+    g_module_memfd_alias[sizeof(g_module_memfd_alias) - 1] = '\0';
+}
+
 void spoof_module_maps(bool clear_write_permission) {
     // clear_write_permission is forwarded straight into the same anonymize pass that already
     // matched these paths, so the write bit is only ever dropped from a range we just verified
@@ -572,6 +580,9 @@ void spoof_module_maps(bool clear_write_permission) {
     constexpr std::array paths{"jit-cache-zygisk", "zygisk-module", "zn-module"};
     for (const char *path : paths) {
         spoof_virtual_maps(path, /*private_only=*/true, clear_write_permission);
+    }
+    if (g_module_memfd_alias[0] != '\0') {
+        spoof_virtual_maps(g_module_memfd_alias, /*private_only=*/true, clear_write_permission);
     }
 }
 

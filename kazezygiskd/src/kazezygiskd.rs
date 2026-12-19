@@ -17,12 +17,13 @@ use anyhow::{Context as AnyhowContext, Result, bail};
 use log::{debug, error, info, trace, warn};
 use serde_json;
 use passfd::FdPassingExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Error;
+use std::io::{Error, Read};
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
+use std::time::SystemTime;
 use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -34,10 +35,96 @@ use std::{
     thread,
 };
 
+/// Per-process injection policy enforced by Zygisk Vault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VaultPolicy {
+    Isolated,
+    SystemOnly,
+    AllowList(HashSet<u32>),
+    Global,
+}
+
+impl VaultPolicy {
+    fn from_str_and_uids(policy: &str, allow_uids: HashSet<u32>) -> Self {
+        match policy.trim().to_ascii_lowercase().as_str() {
+            "system_only" | "system" => Self::SystemOnly,
+            "allowlist" | "allow" => Self::AllowList(allow_uids),
+            "global" | "all" => Self::Global,
+            _ => Self::Isolated,
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Isolated => "isolated",
+            Self::SystemOnly => "system_only",
+            Self::AllowList(_) => "allowlist",
+            Self::Global => "global",
+        }
+    }
+
+    fn allows(&self, uid: u32, is_system_server: bool, is_hidden: bool, deny_uids: &HashSet<u32>) -> bool {
+        if is_system_server || uid == 1000 {
+            return !deny_uids.contains(&1000);
+        }
+        if deny_uids.contains(&uid) {
+            return false;
+        }
+        match self {
+            Self::Isolated => !is_hidden,
+            Self::SystemOnly => false,
+            Self::AllowList(allow) => allow.contains(&uid),
+            Self::Global => true,
+        }
+    }
+
+    fn explicitly_overrides_hidden(&self, uid: u32, deny_uids: &HashSet<u32>) -> bool {
+        if deny_uids.contains(&uid) {
+            return false;
+        }
+        match self {
+            Self::Global => true,
+            Self::AllowList(allow) => allow.contains(&uid),
+            Self::Isolated | Self::SystemOnly => false,
+        }
+    }
+}
+
+struct VaultLink {
+    id: String,
+    slot_path: PathBuf,
+    module_dir: PathBuf,
+    policy: VaultPolicy,
+    deny_uids: HashSet<u32>,
+}
+
+struct VaultBridge {
+    hidden_uids: HashSet<u32>,
+    links: Vec<VaultLink>,
+}
+
+impl VaultBridge {
+    fn empty() -> Self {
+        Self {
+            hidden_uids: HashSet::new(),
+            links: Vec::new(),
+        }
+    }
+}
+
+struct VaultCache {
+    hidden_uids: HashSet<u32>,
+    mtime: Option<SystemTime>,
+}
+
 /// Represents a loaded Zygisk module.
 struct Module {
     name: String,
+    module_dir: PathBuf,
     lib_fd: OwnedFd,
+    policy: VaultPolicy,
+    deny_uids: HashSet<u32>,
+    vaulted: bool,
     /// A handle to the module's companion process socket, if it exists and is running.
     companion: Mutex<Option<UnixStream>>,
 }
@@ -51,6 +138,7 @@ struct AppContext {
     /// `Arc` of the snapshot keeps in-flight work on the set it started with, and retiring
     /// a snapshot drops its companions with it.
     modules: RwLock<Arc<Vec<Module>>>,
+    vault_cache: Mutex<VaultCache>,
     mount_manager: Arc<MountNamespaceManager>,
     zn_companions: Mutex<HashMap<PathBuf, UnixStream>>,
     zn_states: Mutex<HashMap<PathBuf, (u32, u32)>>,
@@ -91,13 +179,21 @@ impl AppContext {
     /// fails leaves the daemon serving the previous set rather than an empty or partial
     /// one. Returns the number of modules now live.
     fn refresh_modules(&self) -> Result<usize> {
-        let modules = load_modules().context("Failed to rescan the module directory")?;
+        let vault = load_vault_bridge();
+        let mtime = vault_file_mtime();
+        {
+            let mut cache = self.vault_cache.lock().unwrap();
+            cache.hidden_uids = vault.hidden_uids.clone();
+            cache.mtime = mtime;
+        }
+        reset_shared_memory_cache();
+        let modules = load_modules(&vault).context("Failed to rescan the module directory")?;
         let count = modules.len();
         let names: Vec<_> = modules.iter().map(|m| m.name.clone()).collect();
         // The status readout is written from what the daemon reports, so a refreshed set
         // has to be reported again or the module list the user sees keeps naming the one
         // the daemon served at startup.
-        if let Err(e) = send_startup_info(&modules) {
+        if let Err(e) = send_startup_info(&modules, &vault) {
             warn!("Failed to report the refreshed module list: {:?}", e);
         }
         // The previous snapshot is dropped once the last in-flight reader releases it,
@@ -108,6 +204,21 @@ impl AppContext {
         info!("Module snapshot refreshed: {} module(s) {:?}", count, names);
         Ok(count)
     }
+
+    fn current_hidden_uids(&self) -> HashSet<u32> {
+        let mtime = vault_file_mtime();
+        let mut cache = self.vault_cache.lock().unwrap();
+        if mtime != cache.mtime {
+            let vault = load_vault_bridge();
+            cache.hidden_uids = vault.hidden_uids;
+            cache.mtime = mtime;
+            drop(cache);
+            reset_shared_memory_cache();
+            let cache = self.vault_cache.lock().unwrap();
+            return cache.hidden_uids.clone();
+        }
+        cache.hidden_uids.clone()
+    }
 }
 
 // Global paths, initialized once at startup.
@@ -115,6 +226,105 @@ static TMP_PATH: OnceLock<String> = OnceLock::new();
 static CONTROLLER_SOCKET: OnceLock<String> = OnceLock::new();
 static DAEMON_SOCKET_PATH: OnceLock<String> = OnceLock::new();
 static SHARED_MEMORY: OnceLock<SharedShm> = OnceLock::new();
+static BOOT_TAG: OnceLock<String> = OnceLock::new();
+
+fn boot_tag() -> &'static str {
+    BOOT_TAG.get_or_init(|| {
+        let mut buf = [0u8; 4];
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                return format!("{:02x}{:02x}{:02x}{:02x}", buf[0], buf[1], buf[2], buf[3]);
+            }
+        }
+        format!("{:08x}", std::process::id())
+    })
+}
+
+fn memfd_shm_name() -> String {
+    format!("jit-cache-{}", boot_tag())
+}
+
+fn memfd_module_name() -> String {
+    format!("jit-mem-{}", boot_tag())
+}
+
+fn short_hash(s: &str) -> String {
+    let mut h: u32 = 2166136261;
+    for b in s.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16777619);
+    }
+    format!("{:08x}", h)
+}
+
+fn companion_worker_name(label: &str) -> String {
+    format!("sysworker-{}-{}", boot_tag(), short_hash(label))
+}
+
+fn vault_json_path() -> Option<PathBuf> {
+    TMP_PATH.get().map(|tmp| Path::new(tmp).join("vault.json"))
+}
+
+fn vault_file_mtime() -> Option<SystemTime> {
+    let path = vault_json_path()?;
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+fn parse_u32_set(val: Option<&serde_json::Value>) -> HashSet<u32> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_u64().and_then(|n| u32::try_from(n).ok()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn load_vault_bridge() -> VaultBridge {
+    let Some(path) = vault_json_path() else {
+        return VaultBridge::empty();
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return VaultBridge::empty();
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        warn!("Vault bridge file {} could not be parsed as JSON", path.display());
+        return VaultBridge::empty();
+    };
+
+    let hidden_uids = parse_u32_set(root.get("hidden_uids"));
+    let mut links = Vec::new();
+    if let Some(arr) = root.get("links").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(slot_path) = item.get("slot_path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let module_dir = item
+                .get("module_dir")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new(constants::PATH_MODULES_DIR).join(id));
+            let policy_str = item
+                .get("policy")
+                .and_then(|v| v.as_str())
+                .unwrap_or("isolated");
+            let allow_uids = parse_u32_set(item.get("allow_uids"));
+            let deny_uids = parse_u32_set(item.get("deny_uids"));
+            links.push(VaultLink {
+                id: id.to_owned(),
+                slot_path: PathBuf::from(slot_path),
+                module_dir,
+                policy: VaultPolicy::from_str_and_uids(policy_str, allow_uids),
+                deny_uids,
+            });
+        }
+    }
+
+    VaultBridge { hidden_uids, links }
+}
 
 /// Module ids ksud keeps out of injection (`/data/system/kazezygisk/quarantine`).
 ///
@@ -185,15 +395,21 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
     // Lenient at startup where a refresh is strict: the daemon serves the heartbeat, the
     // process flags and the mount namespaces too, and all of those are worth having even
     // when the module set could not be read. A later `RefreshModules` can still pick it up.
-    let modules = load_modules().unwrap_or_else(|e| {
+    let initial_vault = load_vault_bridge();
+    let initial_mtime = vault_file_mtime();
+    let modules = load_modules(&initial_vault).unwrap_or_else(|e| {
         warn!("Starting with no modules: {:?}", e);
         Vec::new()
     });
-    send_startup_info(&modules)?;
+    send_startup_info(&modules, &initial_vault)?;
 
     let mount_manager = Arc::new(MountNamespaceManager::new());
     let context = Arc::new(AppContext {
         modules: RwLock::new(Arc::new(modules)),
+        vault_cache: Mutex::new(VaultCache {
+            hidden_uids: initial_vault.hidden_uids,
+            mtime: initial_mtime,
+        }),
         mount_manager,
         zn_companions: Mutex::new(HashMap::new()),
         zn_states: Mutex::new(HashMap::new()),
@@ -310,11 +526,14 @@ fn handle_threaded_action(
     context: &AppContext,
 ) -> Result<()> {
     match action {
-        DaemonSocketAction::GetProcessFlags => handle_get_process_flags(&mut stream),
+        DaemonSocketAction::GetProcessFlags => handle_get_process_flags(&mut stream, context),
         DaemonSocketAction::UpdateMountNamespace => {
             handle_update_mount_namespace(&mut stream, context)
         }
         DaemonSocketAction::ReadModules => handle_read_modules(&mut stream, context),
+        DaemonSocketAction::ReadModulesForProcess => {
+            handle_read_modules_for_process(&mut stream, context)
+        }
         DaemonSocketAction::RequestCompanionSocket => {
             handle_request_companion_socket(&mut stream, context)
         }
@@ -382,7 +601,7 @@ fn get_device_abi() -> String {
 }
 
 /// Sends initial status information to the controller.
-fn send_startup_info(modules: &[Module]) -> Result<()> {
+fn send_startup_info(modules: &[Module], vault: &VaultBridge) -> Result<()> {
     let mut msg = Vec::<u8>::new();
     let info = match root_impl::get() {
         root_impl::RootImpl::APatch
@@ -396,15 +615,54 @@ fn send_startup_info(modules: &[Module]) -> Result<()> {
                     "name": m.name,
                     "type": "zygisk",
                     "target": "zygote",
-                    "companion": false
+                    "companion": false,
+                    "vaulted": m.vaulted,
+                    "policy": m.policy.as_str()
                 }));
             }
 
-            // Scan for Zygisk Next modules (zn_modules.txt)
+            // Scan for Zygisk Next modules (vaulted zn_manifest first, then fallback zn_modules.txt)
             let quarantine = quarantined_modules();
+            let mut seen_zn_names = HashSet::new();
+            for link in &vault.links {
+                let zn_file = link.slot_path.join("zn_manifest");
+                let disabled = link.module_dir.join("disable");
+                let remove = link.module_dir.join("remove");
+                if zn_file.exists()
+                    && !disabled.exists()
+                    && !remove.exists()
+                    && !module_is_quarantined(&quarantine, &link.module_dir, &link.id)
+                {
+                    let mut targets = Vec::new();
+                    let mut has_companion = false;
+                    if let Ok(content) = fs::read_to_string(&zn_file) {
+                        for line in content.lines() {
+                            let parts: Vec<&str> = line.split_whitespace().collect();
+                            if parts.len() >= 2 {
+                                targets.push(parts[0].to_string());
+                                if parts.iter().any(|&p| p == "companion") {
+                                    has_companion = true;
+                                }
+                            }
+                        }
+                    }
+                    seen_zn_names.insert(link.id.clone());
+                    module_entries.push(serde_json::json!({
+                        "name": link.id,
+                        "type": "next",
+                        "target": if targets.is_empty() { "unknown".to_string() } else { targets.join(", ") },
+                        "companion": has_companion,
+                        "vaulted": true,
+                        "policy": link.policy.as_str()
+                    }));
+                }
+            }
             if let Ok(dir) = fs::read_dir(constants::PATH_MODULES_DIR) {
                 for entry in dir.flatten() {
                     let name = entry.file_name().into_string().unwrap_or_default();
+                    if seen_zn_names.contains(&name) {
+                        continue;
+                    }
                     let zn_file = entry.path().join("zn_modules.txt");
                     let disabled = entry.path().join("disable");
                     let remove = entry.path().join("remove");
@@ -430,7 +688,9 @@ fn send_startup_info(modules: &[Module]) -> Result<()> {
                             "name": name,
                             "type": "next",
                             "target": if targets.is_empty() { "unknown".to_string() } else { targets.join(", ") },
-                            "companion": has_companion
+                            "companion": has_companion,
+                            "vaulted": false,
+                            "policy": "isolated"
                         }));
                     }
                 }
@@ -474,20 +734,72 @@ fn get_arch() -> Result<&'static str> {
     }
 }
 
-/// Scans the module directory, loads valid modules, and creates memfds for their libraries.
-fn load_modules() -> Result<Vec<Module>> {
+/// Scans vaulted bridge links first, then falls back to `/data/adb/modules` for any
+/// un-vaulted legacy module, creating opaque sealed memfds for their libraries.
+fn load_modules(vault: &VaultBridge) -> Result<Vec<Module>> {
     let arch = get_arch()?;
     debug!("Daemon architecture: {arch}");
 
     let mut modules = Vec::new();
+    let mut seen_names = HashSet::new();
+    let quarantine = quarantined_modules();
+    let vault_root = fs::canonicalize(constants::PATH_VAULT_SLOTS_DIR).ok();
+
+    // 1. Load isolated Vault-bridged payloads first.
+    for link in &vault.links {
+        let disabled_flag = link.module_dir.join("disable");
+        let remove_flag = link.module_dir.join("remove");
+        if disabled_flag.exists() || remove_flag.exists() {
+            continue;
+        }
+        if module_is_quarantined(&quarantine, &link.module_dir, &link.id) {
+            info!("Skipping quarantined vaulted module `{}`", link.id);
+            continue;
+        }
+        let so_candidate = link.slot_path.join(format!("payload/{arch}.so"));
+        if !so_candidate.exists() {
+            continue;
+        }
+        let Some(ref root) = vault_root else {
+            warn!("Vault slots root {} missing while loading `{}`", constants::PATH_VAULT_SLOTS_DIR, link.id);
+            continue;
+        };
+        let Ok(canonical_so) = fs::canonicalize(&so_candidate) else {
+            warn!("Failed to canonicalize vaulted payload for `{}`", link.id);
+            continue;
+        };
+        if !canonical_so.starts_with(root) {
+            warn!("Rejecting vaulted payload outside vault root for `{}`", link.id);
+            continue;
+        }
+
+        info!("Loading vaulted module `{}` (policy={})...", link.id, link.policy.as_str());
+        match create_library_fd(&canonical_so) {
+            Ok(lib_fd) => {
+                seen_names.insert(link.id.clone());
+                modules.push(Module {
+                    name: link.id.clone(),
+                    module_dir: link.module_dir.clone(),
+                    lib_fd,
+                    policy: link.policy.clone(),
+                    deny_uids: link.deny_uids.clone(),
+                    vaulted: true,
+                    companion: Mutex::new(None),
+                });
+            }
+            Err(e) => {
+                warn!("Failed to create memfd for vaulted `{}`: {}", link.id, e);
+            }
+        }
+    }
+
+    // 2. Fallback for un-vaulted modules under /data/adb/modules (default policy: isolated).
     let dir = match fs::read_dir(constants::PATH_MODULES_DIR) {
         Ok(dir) => dir,
-        // No module directory at all means no modules, which is the normal state on a
-        // build with no root framework. Anything else is a failure to read a directory
-        // that does exist, and must be reported rather than passed off as an empty set:
-        // `refresh_modules` would otherwise retire every live module and call it success.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            warn!("No module directory at {}", constants::PATH_MODULES_DIR);
+            if modules.is_empty() {
+                warn!("No module directory at {}", constants::PATH_MODULES_DIR);
+            }
             return Ok(modules);
         }
         Err(e) => {
@@ -496,13 +808,16 @@ fn load_modules() -> Result<Vec<Module>> {
         }
     };
 
-    let quarantine = quarantined_modules();
     for entry in dir.flatten() {
         let name = entry.file_name().into_string().unwrap_or_default();
+        if seen_names.contains(&name) {
+            continue;
+        }
         let so_path = entry.path().join(format!("zygisk/{arch}.so"));
         let disabled_flag = entry.path().join("disable");
+        let remove_flag = entry.path().join("remove");
 
-        if !so_path.exists() || disabled_flag.exists() {
+        if !so_path.exists() || disabled_flag.exists() || remove_flag.exists() {
             continue;
         }
         if module_is_quarantined(&quarantine, &entry.path(), &name) {
@@ -510,12 +825,16 @@ fn load_modules() -> Result<Vec<Module>> {
             continue;
         }
 
-        info!("Loading module `{}`...", name);
+        info!("Loading un-vaulted module `{}`...", name);
         match create_library_fd(&so_path) {
             Ok(lib_fd) => {
                 modules.push(Module {
                     name,
+                    module_dir: entry.path(),
                     lib_fd,
+                    policy: VaultPolicy::Isolated,
+                    deny_uids: HashSet::new(),
+                    vaulted: false,
                     companion: Mutex::new(None),
                 });
             }
@@ -529,10 +848,10 @@ fn load_modules() -> Result<Vec<Module>> {
 }
 
 /// Creates a sealed, read-only memfd containing the module's shared library.
-/// This is a security measure to prevent the library from being tampered with after loading.
+/// Uses a neutral per-boot name so no "zygisk" or "kaze" marker leaks into `/proc/*/maps`.
 fn create_library_fd(so_path: &Path) -> Result<OwnedFd> {
     let opts = memfd::MemfdOptions::default().allow_sealing(true);
-    let memfd = opts.create("zygisk-module")?;
+    let memfd = opts.create(&memfd_module_name())?;
 
     // Copy the library content into the memfd.
     let file = fs::File::open(so_path)?;
@@ -569,12 +888,11 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
 
     // FIXME: A more robust way to get the current executable path is desirable.
     let self_exe = std::env::args().next().unwrap();
-    let nice_name = self_exe.split('/').last().unwrap_or("kazezygiskd");
 
     let companion_fd = companion_sock.as_raw_fd();
     let mut command = Command::new(&self_exe);
     command
-        .arg0(format!("{}-{}", nice_name, name))
+        .arg0(companion_worker_name(name))
         .arg("companion")
         .arg(companion_fd.to_string());
     // The socket is the one fd that has to survive exec, and clearing the flag is all a
@@ -607,7 +925,7 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
 
 // --- Action Handlers ---
 
-fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
+fn handle_get_process_flags(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
     let uid = stream.read_u32()? as i32;
 
     // Legitimate callers ask this while still running as zygote/root, before dropping
@@ -630,6 +948,20 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
         }
         if root_impl::uid_should_umount(uid) {
             flags |= ProcessFlags::PROCESS_ON_DENYLIST;
+        }
+    }
+
+    if uid >= 0 {
+        let uid_u32 = uid as u32;
+        let hidden_uids = context.current_hidden_uids();
+        if hidden_uids.contains(&uid_u32) {
+            let modules = context.modules();
+            let has_override = modules
+                .iter()
+                .any(|m| m.policy.explicitly_overrides_hidden(uid_u32, &m.deny_uids));
+            if !has_override {
+                flags |= ProcessFlags::PROCESS_IS_VAULT_ISOLATED;
+            }
         }
     }
 
@@ -686,6 +1018,47 @@ fn handle_read_modules(stream: &mut UnixStream, context: &AppContext) -> Result<
     for module in modules.iter() {
         stream.write_string(&module.name)?;
         stream.send_fd(module.lib_fd.as_raw_fd())?;
+    }
+    Ok(())
+}
+
+fn handle_read_modules_for_process(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
+    let requested_uid = stream.read_u32()?;
+    let requested_sys = stream.read_u8()? != 0;
+
+    let peer = utils::peer_uid(stream);
+    let (uid, is_system_server) = match peer {
+        Some(0) => (requested_uid, requested_sys),
+        Some(1000) => (1000, requested_sys || requested_uid == 1000),
+        Some(p) => (p, false),
+        None => (requested_uid, false),
+    };
+
+    context.reap_companions();
+    let hidden_uids = context.current_hidden_uids();
+    let is_hidden = !is_system_server && hidden_uids.contains(&uid);
+    let modules = context.modules();
+    let mut selected = Vec::new();
+    for (idx, module) in modules.iter().enumerate() {
+        if module.policy.allows(uid, is_system_server, is_hidden, &module.deny_uids) {
+            selected.push((idx as u32, module));
+        }
+    }
+
+    stream.write_string(&memfd_module_name())?;
+    stream.write_usize(selected.len())?;
+    for (slot_index, module) in selected {
+        stream.write_u32(slot_index)?;
+        stream.write_string(&module.name)?;
+        stream.send_fd(module.lib_fd.as_raw_fd())?;
+        // Include module_dir fd so Clean-Fork children never need a post-setuid
+        // socket connect for api->getModuleDir() (prevents SELinux avc denials).
+        if let Ok(dir) = fs::File::open(&module.module_dir) {
+            stream.write_u8(1)?;
+            stream.send_fd(dir.as_raw_fd())?;
+        } else {
+            stream.write_u8(0)?;
+        }
     }
     Ok(())
 }
@@ -809,7 +1182,7 @@ fn spawn_zn_companion(context: &AppContext, lib_path: &Path) -> Result<Option<Un
     let companion_fd = companion_sock.as_raw_fd();
     let mut command = Command::new(&self_exe);
     command
-        .arg0("kazezygiskd-zn-companion")
+        .arg0(companion_worker_name(&lib_path.to_string_lossy()))
         .arg("zn-companion")
         .arg(lib_path)
         .arg(companion_fd.to_string());
@@ -837,8 +1210,7 @@ fn handle_get_module_dir(stream: &mut UnixStream, context: &AppContext) -> Resul
     let index = stream.read_usize()?;
     let modules = context.modules();
     let module = module_at(&modules, index)?;
-    let dir_path = format!("{}/{}", constants::PATH_MODULES_DIR, module.name);
-    let dir = fs::File::open(dir_path)?;
+    let dir = fs::File::open(&module.module_dir)?;
     stream.send_fd(dir.as_raw_fd())?;
     Ok(())
 }
@@ -866,47 +1238,37 @@ fn is_elf_matching_arch(path: &Path) -> bool {
     header[4] == expected_class
 }
 
-fn scan_zn_modules_for_target(process_name: &str, process_path: &str) -> Result<Vec<ZnPlanModule>> {
+fn scan_zn_modules_for_target(
+    process_name: &str,
+    process_path: &str,
+    caller_uid: Option<u32>,
+    hidden_uids: &HashSet<u32>,
+) -> Result<Vec<ZnPlanModule>> {
     let mut results = Vec::new();
-    let dir = match fs::read_dir(constants::PATH_MODULES_DIR) {
-        Ok(d) => d,
-        Err(e) => {
-            warn!("Failed to read modules directory for ZN: {}", e);
-            return Ok(results);
-        }
-    };
-
-    let mut seen_libs = std::collections::HashSet::new();
+    let mut seen_libs = HashSet::new();
+    let mut seen_modules = HashSet::new();
     let quarantine = quarantined_modules();
+    let vault = load_vault_bridge();
+    let vault_root = fs::canonicalize(constants::PATH_VAULT_SLOTS_DIR).ok();
+    let is_hidden_caller = caller_uid
+        .filter(|&u| u >= 10000)
+        .is_some_and(|u| hidden_uids.contains(&u));
 
-    for entry in dir.flatten() {
-        let mod_dir = entry.path();
-        let disabled = mod_dir.join("disable");
-        let remove = mod_dir.join("remove");
-        let zn_file = mod_dir.join("zn_modules.txt");
-
-        if !zn_file.exists() || disabled.exists() || remove.exists() {
-            continue;
-        }
-        let dir_name = entry.file_name().into_string().unwrap_or_default();
-        if module_is_quarantined(&quarantine, &mod_dir, &dir_name) {
-            continue;
-        }
-
-        let content = match fs::read_to_string(&zn_file) {
+    let mut parse_zn_manifest = |manifest: &Path,
+                                 base_root: &Path,
+                                 canonical_guard: &Path| {
+        let content = match fs::read_to_string(manifest) {
             Ok(c) => c,
             Err(e) => {
-                warn!("Failed to read {}: {}", zn_file.display(), e);
-                continue;
+                warn!("Failed to read {}: {}", manifest.display(), e);
+                return;
             }
         };
-
         for line in content.lines() {
             let tokens: Vec<&str> = line.split_whitespace().collect();
             if tokens.len() < 2 {
                 continue;
             }
-
             let first = tokens[0];
             let target_matches = if let Some(target_name) = first.strip_prefix("name=") {
                 if target_name == "zygote" || target_name == "zygote64" || target_name == "zygote32" {
@@ -919,58 +1281,40 @@ fn scan_zn_modules_for_target(process_name: &str, process_path: &str) -> Result<
             } else {
                 false
             };
-
             if !target_matches {
                 continue;
             }
-
             let companion = tokens[1..tokens.len() - 1].contains(&"companion");
             let lib_subpath = tokens.last().unwrap();
-
             let candidate = if lib_subpath.starts_with('/') {
                 PathBuf::from(lib_subpath)
             } else {
-                mod_dir.join(lib_subpath)
+                base_root.join(lib_subpath)
             };
-
-            let canonical_mod = match fs::canonicalize(&mod_dir) {
-                Ok(p) => p,
-                Err(_) => continue,
+            let Ok(canonical_lib) = fs::canonicalize(&candidate) else {
+                continue;
             };
-            let canonical_lib = match fs::canonicalize(&candidate) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-
-            if !canonical_lib.starts_with(&canonical_mod) || canonical_lib == canonical_mod {
+            if !canonical_lib.starts_with(canonical_guard) || canonical_lib == canonical_guard {
                 warn!(
-                    "ZN module lib `{}` is outside module dir `{}`",
+                    "ZN module lib `{}` is outside allowed root `{}`",
                     canonical_lib.display(),
-                    canonical_mod.display()
+                    canonical_guard.display()
                 );
                 continue;
             }
-
             if !is_elf_matching_arch(&canonical_lib) {
-                trace!(
-                    "Skipping ZN module lib `{}`: architecture mismatch",
-                    canonical_lib.display()
-                );
                 continue;
             }
-
             let lib_path_str = canonical_lib.to_string_lossy().into_owned();
-            if seen_libs.contains(&lib_path_str) {
+            if !seen_libs.insert(lib_path_str.clone()) {
                 continue;
             }
-
             match create_library_fd(&canonical_lib) {
                 Ok(lib_fd) => {
                     info!(
                         "ZN: prepared module `{}` for {} (companion={})",
                         lib_path_str, process_name, companion
                     );
-                    seen_libs.insert(lib_path_str.clone());
                     results.push(ZnPlanModule {
                         lib_path: lib_path_str,
                         companion,
@@ -982,17 +1326,70 @@ fn scan_zn_modules_for_target(process_name: &str, process_path: &str) -> Result<
                 }
             }
         }
+    };
+
+    // 1. Vaulted ZN manifests first.
+    if let Some(ref root) = vault_root {
+        for link in &vault.links {
+            let zn_file = link.slot_path.join("zn_manifest");
+            if !zn_file.exists()
+                || link.module_dir.join("disable").exists()
+                || link.module_dir.join("remove").exists()
+                || module_is_quarantined(&quarantine, &link.module_dir, &link.id)
+            {
+                continue;
+            }
+            if let Some(uid) = caller_uid {
+                let is_sys = uid == 1000;
+                if uid >= 1000 && !link.policy.allows(uid, is_sys, is_hidden_caller, &link.deny_uids) {
+                    continue;
+                }
+            }
+            seen_modules.insert(link.id.clone());
+            if let Ok(slot_canon) = fs::canonicalize(&link.slot_path) {
+                if slot_canon.starts_with(root) {
+                    let zn_root = slot_canon.join("zn");
+                    parse_zn_manifest(&zn_file, &zn_root, &slot_canon);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback for un-vaulted ZN modules under /data/adb/modules (blocked for hidden callers).
+    if !is_hidden_caller {
+        if let Ok(dir) = fs::read_dir(constants::PATH_MODULES_DIR) {
+            for entry in dir.flatten() {
+                let mod_dir = entry.path();
+                let dir_name = entry.file_name().into_string().unwrap_or_default();
+                if seen_modules.contains(&dir_name) {
+                    continue;
+                }
+                let zn_file = mod_dir.join("zn_modules.txt");
+                if !zn_file.exists()
+                    || mod_dir.join("disable").exists()
+                    || mod_dir.join("remove").exists()
+                    || module_is_quarantined(&quarantine, &mod_dir, &dir_name)
+                {
+                    continue;
+                }
+                if let Ok(canonical_mod) = fs::canonicalize(&mod_dir) {
+                    parse_zn_manifest(&zn_file, &mod_dir, &canonical_mod);
+                }
+            }
+        }
     }
 
     Ok(results)
 }
 
-fn handle_get_zn_plan(stream: &mut UnixStream, _context: &AppContext) -> Result<()> {
+fn handle_get_zn_plan(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
     let process_name = stream.read_string()?;
     let process_path = stream.read_string()?;
-    debug!("GetZnPlan request for process: name={}, path={}", process_name, process_path);
+    let caller_uid = utils::peer_uid(stream);
+    let hidden_uids = context.current_hidden_uids();
+    debug!("GetZnPlan request for process: name={}, path={}, uid={:?}", process_name, process_path, caller_uid);
 
-    let matching = scan_zn_modules_for_target(&process_name, &process_path)?;
+    let matching = scan_zn_modules_for_target(&process_name, &process_path, caller_uid, &hidden_uids)?;
     stream.write_usize(matching.len())?;
 
     for m in matching {
@@ -1025,9 +1422,12 @@ fn handle_report_zn_module(stream: &mut UnixStream, context: &AppContext) -> Res
     let lib_path = PathBuf::from(stream.read_string()?);
     let injected = stream.read_u8()? != 0;
 
-    // Only paths inside the modules directory are tracked; anything else is not a ZN module we handed out.
-    let modules_dir = fs::canonicalize(constants::PATH_MODULES_DIR)?;
-    if lib_path.strip_prefix(&modules_dir).is_ok() {
+    // Track paths inside either the modules directory or the isolated Vault slots root.
+    let modules_dir = fs::canonicalize(constants::PATH_MODULES_DIR).ok();
+    let vault_dir = fs::canonicalize(constants::PATH_VAULT_SLOTS_DIR).ok();
+    let allowed = modules_dir.is_some_and(|d| lib_path.strip_prefix(&d).is_ok())
+        || vault_dir.is_some_and(|d| lib_path.strip_prefix(&d).is_ok());
+    if allowed {
         let mut states = context.zn_states.lock().unwrap();
         let entry = states.entry(lib_path.clone()).or_insert((0, 0));
         if injected {
@@ -1064,7 +1464,7 @@ fn initialize_shared_memory() -> Result<()> {
     let size = size_of::<constants::ShmLayout>();
     let memfd = memfd::MemfdOptions::default()
         .allow_sealing(true)
-        .create("kazezygisk-shm")?;
+        .create(&memfd_shm_name())?;
 
     {
         let file = memfd.as_file();
@@ -1122,6 +1522,25 @@ fn initialize_shared_memory() -> Result<()> {
 }
 
 
+
+fn reset_shared_memory_cache() {
+    if let Some(shm) = SHARED_MEMORY.get() {
+        let _guard = shm.write_lock.lock().unwrap();
+        let layout = shm.layout();
+        let base_version = layout.version.load(Ordering::Relaxed);
+        layout
+            .version
+            .store(base_version.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        for entry in layout.entries.iter() {
+            entry.uid.store(u32::MAX, Ordering::Relaxed);
+            entry.flags.store(0, Ordering::Relaxed);
+        }
+        layout
+            .version
+            .store(base_version.wrapping_add(2), Ordering::Release);
+    }
+}
 
 fn cache_process_flags(uid: u32, flags: u32) {
     if let Some(shm) = SHARED_MEMORY.get() {

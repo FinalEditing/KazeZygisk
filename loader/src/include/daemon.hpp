@@ -53,8 +53,16 @@ namespace kazezygiskd {
 struct Module {
     std::string name;
     UniqueFd memfd;
+    UniqueFd dir_fd;
+    size_t index = 0;
 
-    inline explicit Module(std::string name, int memfd) : name(name), memfd(memfd) {}
+    inline explicit Module(std::string name, int memfd, size_t index = 0, int dir_fd = -1)
+        : name(std::move(name)), memfd(memfd), dir_fd(dir_fd), index(index) {}
+};
+
+struct ModuleList {
+    std::string memfd_alias;
+    std::vector<Module> modules;
 };
 
 struct ZnPlanEntry {
@@ -82,6 +90,7 @@ enum class SocketAction {
     GetZnPlan,
     ReportZnModule,
     RefreshModules,
+    ReadModulesForProcess,
 };
 
 enum class MountNamespace { Clean, Root };
@@ -95,6 +104,8 @@ int Connect(uint8_t retry);
 bool PingHeartbeat();
 
 std::vector<Module> ReadModules();
+
+ModuleList ReadModulesForProcess(uint32_t uid, bool is_system_server);
 
 uint32_t GetProcessFlags(uid_t uid);
 
