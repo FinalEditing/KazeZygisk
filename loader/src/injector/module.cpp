@@ -558,17 +558,22 @@ void ZygiskContext::nativeForkSystemServer_pre() {
             break;
         }
     }
-
-    fork_pre();
-    if (is_child()) {
-        server_specialize_pre();
-        kazezygiskd::CacheMountNamespace(getpid());
+    if (!g_hook->clean_fork) {
+        fork_pre();
+        if (is_child()) {
+            server_specialize_pre();
+            kazezygiskd::CacheMountNamespace(getpid());
+        }
+        sanitize_fds();
     }
-    sanitize_fds();
 }
 
 void ZygiskContext::nativeForkSystemServer_post() {
     if (is_child()) {
+        if (g_hook->clean_fork) {
+            server_specialize_pre();
+            kazezygiskd::CacheMountNamespace(getpid());
+        }
         LOGV("post forkSystemServer");
         kazezygiskd::UnmapSharedMemory();
         server_specialize_post();
@@ -615,8 +620,16 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
     g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
     flags |= APP_FORK_AND_SPECIALIZE;
 
-    if (g_hook->zygote_unmounted_times < 5 && g_hook->zygote_traces.size() == 0) {
+    // Fetch process flags while still uid=0 in zygote64 so hidden/denylisted
+    // apps never need to touch cp64.sock after setuid().
+    if (g_hook->clean_fork) {
         info_flags = kazezygiskd::GetProcessFlags(args.app->uid);
+    }
+
+    if (g_hook->zygote_unmounted_times < 5 && g_hook->zygote_traces.size() == 0) {
+        if (info_flags == 0) {
+            info_flags = kazezygiskd::GetProcessFlags(args.app->uid);
+        }
 
         g_hook->zygote_traces = check_zygote_traces(info_flags, g_hook->zygote_unmounted_times);
 
@@ -639,16 +652,20 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
         }
     }
 
-    fork_pre();
-    if (is_child()) {
-        app_specialize_pre();
+    if (!g_hook->clean_fork) {
+        fork_pre();
+        if (is_child()) {
+            app_specialize_pre();
+        }
+        sanitize_fds();
     }
-
-    sanitize_fds();
 }
 
 void ZygiskContext::nativeForkAndSpecialize_post() {
     if (is_child()) {
+        if (g_hook->clean_fork) {
+            app_specialize_pre();
+        }
         LOGV("post forkAndSpecialize [%s]", process);
         kazezygiskd::UnmapSharedMemory();
         app_specialize_post();

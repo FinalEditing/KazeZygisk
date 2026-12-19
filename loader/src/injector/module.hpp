@@ -3,8 +3,10 @@
 #include <regex.h>
 
 #include <bitset>
+#include <deque>
 #include <list>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "api.hpp"
@@ -336,7 +338,15 @@ struct HookContext {
     jint MODIFIER_NATIVE = 0;
     jmethodID member_getModifiers = nullptr;
     std::vector<lsplt::MapInfo> cached_map_infos = {};
+    // Default ON: leave libandroid_runtime.so completely pristine (0 kB Private_Dirty,
+    // no duplicate backup VMA) inside zygote64 by capturing the real fork() PID from
+    // nativeFork* JNI hooks and unhooking strdup/property_get right after bootstrap.
+    bool clean_fork = true;
     std::vector<std::tuple<dev_t, ino_t, const char *, void **>> plt_backup;
+    // Per-(library, symbol) stable backup slots for optional PLT hooks so
+    // unhooked libraries are pruned cleanly and never break restore_plt_hook().
+    std::deque<void *> optional_backups;
+    std::vector<std::pair<void **, void **>> optional_shared_targets;
     std::vector<mount_info> zygote_traces;
 
     HookContext(void *start_addr, size_t block_size);

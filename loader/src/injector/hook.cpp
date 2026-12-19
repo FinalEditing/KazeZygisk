@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <unwind.h>
 #include <fcntl.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <string>
@@ -111,6 +112,28 @@ HookContext *g_hook;
     ret (*old_##func)(__VA_ARGS__);                                                                \
     ret new_##func(__VA_ARGS__)
 
+static bool config_flag_equals(const char *key, const char *value) {
+    FILE *fp = fopen("/data/system/kazezygisk/config.prop", "re");
+    if (!fp) return false;
+    char needle[64];
+    snprintf(needle, sizeof(needle), "%s=%s", key, value);
+    char line[128];
+    bool found = false;
+    while (fgets(line, sizeof(line), fp) != nullptr) {
+        char *end = line + strlen(line);
+        while (end > line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' ||
+                              end[-1] == '\t')) {
+            *--end = '\0';
+        }
+        if (strcmp(line, needle) == 0) {
+            found = true;
+            break;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
 DCL_HOOK_FUNC(static char *, strdup, const char *str) {
     static std::atomic<bool> zygote_hooked{false};
     
@@ -120,6 +143,21 @@ DCL_HOOK_FUNC(static char *, strdup, const char *str) {
             if (zygote_hooked.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
                 g_hook->hook_zygote_jni();
                 g_hook->cached_map_infos = safe_scan_map_infos();
+
+                // Unhook strdup immediately once ZygoteInit has been hooked so
+                // libandroid_runtime.so is restored to pristine state in zygote64
+                // (via LSPlt mremap -> 0 kB Private_Dirty and zero backup VMA once
+                // property_get also unhooks itself).
+                for (auto it = g_hook->plt_backup.rbegin(); it != g_hook->plt_backup.rend(); ++it) {
+                    const auto &[dev, inode, sym, old_func] = *it;
+                    if (*old_func == old_strdup) {
+                        if (lsplt::RegisterHook(dev, inode, sym, *old_func, nullptr) &&
+                            lsplt::CommitHook(g_hook->cached_map_infos, true)) {
+                            g_hook->plt_backup.erase(std::next(it).base());
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
@@ -352,8 +390,12 @@ void HookContext::register_hook(dev_t dev, ino_t inode, const char *symbol, void
 
 void HookContext::register_hook_optional(dev_t dev, ino_t inode, const char *symbol, void *new_func,
                                          void **old_func) {
-    if (lsplt::RegisterHook(dev, inode, symbol, new_func, old_func)) {
-        plt_backup.emplace_back(dev, inode, symbol, old_func);
+    void *&slot = optional_backups.emplace_back(nullptr);
+    if (lsplt::RegisterHook(dev, inode, symbol, new_func, &slot)) {
+        plt_backup.emplace_back(dev, inode, symbol, &slot);
+        optional_shared_targets.emplace_back(&slot, old_func);
+    } else {
+        optional_backups.pop_back();
     }
 }
 
@@ -367,6 +409,10 @@ void HookContext::hook_plt() {
     ino_t android_runtime_inode = 0;
     dev_t android_runtime_dev = 0;
 
+    // Clean-Fork Zero-Dirty mode is enabled by default (set clean_fork=0 in
+    // config.prop to restore legacy fork/unshare PLT hooks on libandroid_runtime.so).
+    clean_fork = !config_flag_equals("clean_fork", "0");
+
     cached_map_infos = safe_scan_map_infos();
     for (auto &map : cached_map_infos) {
         if (map.path.ends_with("/libandroid_runtime.so")) {
@@ -376,39 +422,63 @@ void HookContext::hook_plt() {
         }
     }
 
-    PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, fork);
-    PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, unshare);
+    if (!clean_fork) {
+        PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, fork);
+        PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, unshare);
+    }
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, strdup);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, property_get);
 
-    // Precise FD-tracked TracerPid sanitization hooks on relevant runtime libraries
-    for (const auto &map : cached_map_infos) {
-        if (map.offset != 0 || !map.is_private || !(map.perms & PROT_READ)) continue;
-        if (map.path.ends_with("/libkazezygisk.so") || map.path.ends_with("/libc.so")) continue;
+    // Optional FD-tracked TracerPid sanitization hooks.
+    // Disabled by default because TracerPid is already 0 once ptrace detaches, and
+    // hooking open/openat/close/read across 5 core libraries via LSPlt creates duplicate
+    // RELRO backup VMAs + rw-p anonymous segments in zygote64 inherited by every app.
+    // Opt in via tracer_pid_hooks=1 in config.prop if ever needed.
+    std::vector<std::pair<dev_t, ino_t>> hooked_libs;
+    if (config_flag_equals("tracer_pid_hooks", "1")) {
+        for (const auto &map : cached_map_infos) {
+            if (map.offset != 0 || !map.is_private || !(map.perms & PROT_READ)) continue;
+            if (map.path.ends_with("/libkazezygisk.so") || map.path.ends_with("/libc.so")) continue;
 
-        if (map.path.ends_with("/libandroid_runtime.so") ||
-            map.path.ends_with("/libart.so") ||
-            map.path.ends_with("/libjavacore.so") ||
-            map.path.ends_with("/libopenjdk.so") ||
-            map.path.ends_with("/libbase.so")) {
-            register_hook_optional(map.dev, map.inode, "open",
-                                   reinterpret_cast<void *>(new_open),
-                                   reinterpret_cast<void **>(&old_open));
-            register_hook_optional(map.dev, map.inode, "openat",
-                                   reinterpret_cast<void *>(new_openat),
-                                   reinterpret_cast<void **>(&old_openat));
-            register_hook_optional(map.dev, map.inode, "close",
-                                   reinterpret_cast<void *>(new_close),
-                                   reinterpret_cast<void **>(&old_close));
-            register_hook_optional(map.dev, map.inode, "read",
-                                   reinterpret_cast<void *>(new_read),
-                                   reinterpret_cast<void **>(&old_read));
+            if (map.path.ends_with("/libandroid_runtime.so") ||
+                map.path.ends_with("/libart.so") ||
+                map.path.ends_with("/libjavacore.so") ||
+                map.path.ends_with("/libopenjdk.so") ||
+                map.path.ends_with("/libbase.so")) {
+                auto lib_id = std::make_pair(map.dev, map.inode);
+                if (std::find(hooked_libs.begin(), hooked_libs.end(), lib_id) != hooked_libs.end()) {
+                    continue;
+                }
+                hooked_libs.push_back(lib_id);
+                register_hook_optional(map.dev, map.inode, "open",
+                                       reinterpret_cast<void *>(new_open),
+                                       reinterpret_cast<void **>(&old_open));
+                register_hook_optional(map.dev, map.inode, "openat",
+                                       reinterpret_cast<void *>(new_openat),
+                                       reinterpret_cast<void **>(&old_openat));
+                register_hook_optional(map.dev, map.inode, "close",
+                                       reinterpret_cast<void *>(new_close),
+                                       reinterpret_cast<void **>(&old_close));
+                register_hook_optional(map.dev, map.inode, "read",
+                                       reinterpret_cast<void *>(new_read),
+                                       reinterpret_cast<void **>(&old_read));
+            }
         }
     }
 
-    if (!lsplt::CommitHook(cached_map_infos)) LOGE("HookContext::hook_plt failed");
+    if (!plt_backup.empty() && !lsplt::CommitHook(cached_map_infos)) {
+        LOGE("HookContext::hook_plt failed");
+    }
 
-    // Remove unhooked methods
+    // Populate shared fallback pointers from whichever library slots actually resolved
+    for (const auto &[slot_ptr, shared_target] : optional_shared_targets) {
+        if (*slot_ptr != nullptr && shared_target != nullptr && *shared_target == nullptr) {
+            *shared_target = *slot_ptr;
+        }
+    }
+    optional_shared_targets.clear();
+
+    // Remove unhooked methods (now strictly per library and symbol)
     plt_backup.erase(std::remove_if(plt_backup.begin(), plt_backup.end(),
                                     [](auto &t) { return *std::get<3>(t) == nullptr; }),
                      plt_backup.end());
@@ -428,22 +498,25 @@ void HookContext::hook_unloader() {
     }
 
     PLT_HOOK_REGISTER(art_dev, art_inode, pthread_attr_setstacksize);
-    if (!lsplt::CommitHook(cached_map_infos)) {
+    if (!plt_backup.empty() && !lsplt::CommitHook(cached_map_infos)) {
         LOGE("HookContext::hook_unloader failed");
     }
 }
 
 void HookContext::restore_plt_hook() {
-    // Unhook plt_hook
-    for (const auto &[dev, inode, sym, old_func] : plt_backup) {
-        if (!lsplt::RegisterHook(dev, inode, sym, *old_func, nullptr)) {
-            LOGE("failed to register plt_hook [%s]", sym);
+    // Unhook all remaining LSPlt hooks (e.g. libart.so pthread_attr_setstacksize,
+    // and optional legacy/tracer_pid_hooks slots).
+    if (!plt_backup.empty()) {
+        for (const auto &[dev, inode, sym, old_func] : plt_backup) {
+            if (!lsplt::RegisterHook(dev, inode, sym, *old_func, nullptr)) {
+                LOGE("failed to register plt_hook [%s]", sym);
+                should_unmap = false;
+            }
+        }
+        if (!lsplt::CommitHook(cached_map_infos, true)) {
+            LOGE("failed to restore plt_hook");
             should_unmap = false;
         }
-    }
-    if (!lsplt::CommitHook(cached_map_infos, true)) {
-        LOGE("failed to restore plt_hook");
-        should_unmap = false;
     }
 }
 

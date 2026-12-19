@@ -98,9 +98,15 @@ class ForkAndSpec(JNIHook):
                 decl += ind(3) + f'args.{a.name} = &{a.name};'
         decl += ind(3) + 'ZygiskContext ctx(env, &args);'
         decl += ind(3) + f'ctx.{self.base_name()}_pre();'
-        decl += ind(3) + self.orig_method(name, i) + '('
-        decl += ind(4) + f'env, clazz, {self.name_list()}'
-        decl += ind(3) + ');'
+        if self.ret.type.cpp == 'jint':
+            decl += ind(3) + 'jint _real_pid = ' + self.orig_method(name, i) + '('
+            decl += ind(4) + f'env, clazz, {self.name_list()}'
+            decl += ind(3) + ');'
+            decl += ind(3) + 'if (ctx.pid < 0) ctx.pid = _real_pid;'
+        else:
+            decl += ind(3) + self.orig_method(name, i) + '('
+            decl += ind(4) + f'env, clazz, {self.name_list()}'
+            decl += ind(3) + ');'
         decl += ind(3) + f'ctx.{self.base_name()}_post();'
         return decl
 
