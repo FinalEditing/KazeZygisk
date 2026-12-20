@@ -54,7 +54,6 @@ int spoof_fd_maps(int fd, bool private_only = true);
 int spoof_loaded_object_maps(uintptr_t address, bool private_only = true);
 
 void spoof_module_maps(bool clear_write_permission);
-void set_module_memfd_alias(const char *alias);
 
 void spoof_zygote_fossil(char *search_from, char *search_to, const char *anchor);
 

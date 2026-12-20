@@ -128,3 +128,13 @@ pub fn uid_is_manager(uid: i32) -> bool {
         _ => false,
     }
 }
+
+/// Whether the running root solution supports live Hideapps SU v3.1 Zygisk isolation.
+pub fn has_hideapps_v31() -> bool {
+    matches!(get(), RootImpl::KernelSU) && kernelsu::has_hideapps_v31()
+}
+
+/// Whether `uid` must be completely isolated from Zygisk according to Hideapps SU v3.1.
+pub fn uid_hideapp_zygisk_isolate(uid: i32) -> bool {
+    matches!(get(), RootImpl::KernelSU) && kernelsu::uid_hideapp_zygisk_isolate(uid)
+}

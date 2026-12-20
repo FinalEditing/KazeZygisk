@@ -170,7 +170,9 @@ DCL_HOOK_FUNC(int, fork) { return (g_ctx && g_ctx->pid >= 0) ? g_ctx->pid : old_
 // Unmount stuffs in the process's private mount namespace
 DCL_HOOK_FUNC(static int, unshare, int flags) {
     if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE)) {
-        bool should_unmount = !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
+        bool hideapp_isolated = (g_ctx->info_flags & PROCESS_IS_HIDEAPP_ZYGISK_ISOLATED) != 0;
+        bool should_unmount = (hideapp_isolated ||
+                               !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT))) &&
                               (g_ctx->flags & DO_REVERT_UNMOUNT);
         if (!should_unmount && g_hook->zygote_unmounted_times > 0) {
             ZygiskContext::update_mount_namespace(kazezygiskd::MountNamespace::Root);
@@ -409,9 +411,10 @@ void HookContext::hook_plt() {
     ino_t android_runtime_inode = 0;
     dev_t android_runtime_dev = 0;
 
-    // Clean-Fork Zero-Dirty mode is enabled by default (set clean_fork=0 in
-    // config.prop to restore legacy fork/unshare PLT hooks on libandroid_runtime.so).
-    clean_fork = !config_flag_equals("clean_fork", "0");
+    // Clean-Fork Zero-Dirty mode is disabled by default (set clean_fork=1 in
+    // config.prop to opt in). Keeping it off preserves fork/unshare PLT hooks so
+    // DO_REVERT_UNMOUNT switches isolated apps into the Clean mount namespace.
+    clean_fork = config_flag_equals("clean_fork", "1");
 
     cached_map_infos = safe_scan_map_infos();
     for (auto &map : cached_map_infos) {

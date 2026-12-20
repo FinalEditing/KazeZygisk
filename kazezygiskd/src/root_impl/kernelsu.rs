@@ -82,9 +82,20 @@ const KSU_IOCTL_UID_GRANTED_ROOT: u32 = 0xC0004B08;  // nr=8, dir=RW
 const KSU_IOCTL_UID_SHOULD_UMOUNT: u32 = 0xC0004B09; // nr=9, dir=RW
 const KSU_IOCTL_GET_MANAGER_UID: u32 = 0x80004B0A;   // nr=10, dir=R
 const KSU_IOCTL_SET_FEATURE: u32 = 0x40004B0E;       // nr=14, dir=W
+// _IOC(_IOC_READ | _IOC_WRITE, 'K', 300, sizeof(struct ksu_extension_cmd))
+const KSU_IOCTL_EXTENSION: u32 =
+    (3u32 << 30) | ((std::mem::size_of::<KsuExtensionCmd>() as u32) << 16) | ((b'K' as u32) << 8) | (300u32 & 0xFF);
 
 /// KernelSU feature identifier for in-kernel per-app module unmounting.
 const KSU_FEATURE_KERNEL_UMOUNT: u32 = 1;
+
+/// KernelSU extension subsystem constants matching `uapi/extension.h`.
+const KSU_EXTENSION_HIDEAPPS: u32 = 6;
+const KSU_EXTENSION_IO: u32 = 3;
+const KSU_EXTENSION_API_VERSION: u32 = 2;
+const KSU_HIDEAPPS_IO_OP_CHECK_UID: u32 = 7;
+const KSU_HIDEAPPS_IO_OP_GET_META: u32 = 14;
+const KSU_HIDEAPP_FLAG_ZYGISK_ISOLATE: u32 = 1 << 12;
 
 /// Data structures for ioctl commands.
 /// The `#[repr(C)]` attribute is critical to ensure that the memory layout of these
@@ -120,6 +131,48 @@ struct KsuSetFeatureCmd {
     feature_id: u32,
     value: u64,
 }
+
+/// Mirrors `struct ksu_extension_cmd` from KernelSU `uapi/extension.h`.
+#[repr(C)]
+struct KsuExtensionCmd {
+    id: u32,
+    op: u32,
+    supported: u32,
+    api_version: u32,
+    value: u64,
+    user_ptr: u64,
+}
+
+/// Mirrors `struct ksu_extension_hideapps_cmd` from KernelSU `uapi/extension.h`.
+#[repr(C)]
+struct KsuExtensionHideappsCmd {
+    op: u32,
+    flags: u32,
+    uid: u32,
+    buf_size: u32,
+    arg: u64,
+}
+
+/// Mirrors `struct ksu_hideapps_meta` from KernelSU `uapi/extension.h`.
+#[repr(C)]
+struct KsuHideappsMeta {
+    uapi_version: u32,
+    supported_flags: u32,
+    global_flags: u32,
+    enabled: u32,
+    app_count: u32,
+    custom_path_count: u32,
+    cloak_pkg_count: u32,
+    active_vfs_inodes: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<KsuExtensionCmd>() == 32);
+    assert!(std::mem::size_of::<KsuExtensionHideappsCmd>() == 24);
+    assert!(std::mem::size_of::<KsuHideappsMeta>() == 32);
+};
+
+static HIDEAPPS_V31_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
 // --- Legacy `prctl` Interface Constants ---
 
@@ -275,6 +328,85 @@ pub fn uid_is_manager(uid: i32) -> bool {
         },
         None => false,
     }
+}
+
+/// Checks once whether the running kernel exposes Hideapps SU v3.1
+/// (`KSU_HIDEAPP_FLAG_ZYGISK_ISOLATE` in `meta.supported_flags`).
+pub fn has_hideapps_v31() -> bool {
+    *HIDEAPPS_V31_SUPPORTED.get_or_init(|| {
+        let Some(result) = KSU_RESULT.get().and_then(|opt| opt.as_ref()) else {
+            return false;
+        };
+        let Method::Ioctl(fd) = result.method else {
+            return false;
+        };
+        let mut meta = KsuHideappsMeta {
+            uapi_version: 0,
+            supported_flags: 0,
+            global_flags: 0,
+            enabled: 0,
+            app_count: 0,
+            custom_path_count: 0,
+            cloak_pkg_count: 0,
+            active_vfs_inodes: 0,
+        };
+        let mut hc = KsuExtensionHideappsCmd {
+            op: KSU_HIDEAPPS_IO_OP_GET_META,
+            flags: 0,
+            uid: 0,
+            buf_size: std::mem::size_of::<KsuHideappsMeta>() as u32,
+            arg: (&raw mut meta) as u64,
+        };
+        let mut ec = KsuExtensionCmd {
+            id: KSU_EXTENSION_HIDEAPPS,
+            op: KSU_EXTENSION_IO,
+            supported: 0,
+            api_version: KSU_EXTENSION_API_VERSION,
+            value: 0,
+            user_ptr: (&raw mut hc) as u64,
+        };
+        if ksuctl_ioctl(fd, KSU_IOCTL_EXTENSION, &mut ec).is_err() {
+            return false;
+        }
+        let supported =
+            meta.uapi_version >= 3 && (meta.supported_flags & KSU_HIDEAPP_FLAG_ZYGISK_ISOLATE) != 0;
+        if supported {
+            info!("Hideapps SU v3.1 detected; live kernel Zygisk isolation enabled");
+        }
+        supported
+    })
+}
+
+/// Queries the kernel's lockless RCU Hideapps SU bitmap directly for `uid`.
+/// Returns `true` when `uid` is hidden AND `KSU_HIDEAPP_FLAG_ZYGISK_ISOLATE` is active.
+pub fn uid_hideapp_zygisk_isolate(uid: i32) -> bool {
+    if uid < 0 || !has_hideapps_v31() {
+        return false;
+    }
+    let Some(result) = KSU_RESULT.get().and_then(|opt| opt.as_ref()) else {
+        return false;
+    };
+    let Method::Ioctl(fd) = result.method else {
+        return false;
+    };
+    let mut hc = KsuExtensionHideappsCmd {
+        op: KSU_HIDEAPPS_IO_OP_CHECK_UID,
+        flags: 0,
+        uid: uid as u32,
+        buf_size: 0,
+        arg: 0,
+    };
+    let mut ec = KsuExtensionCmd {
+        id: KSU_EXTENSION_HIDEAPPS,
+        op: KSU_EXTENSION_IO,
+        supported: 0,
+        api_version: KSU_EXTENSION_API_VERSION,
+        value: 0,
+        user_ptr: (&raw mut hc) as u64,
+    };
+    ksuctl_ioctl(fd, KSU_IOCTL_EXTENSION, &mut ec)
+        .map(|_| hc.flags != 0 && (hc.buf_size & KSU_HIDEAPP_FLAG_ZYGISK_ISOLATE) != 0)
+        .unwrap_or(false)
 }
 
 /// Toggles KernelSU's in-kernel per-app module unmount (`kernel_umount`).

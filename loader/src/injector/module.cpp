@@ -1,6 +1,7 @@
 #include "module.hpp"
 
 #include <android/dlext.h>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -112,16 +113,8 @@ bool ZygiskModule::valid() const {
 /* Zygisksu changed: Use own kazezygiskd */
 int ZygiskModule::connectCompanion() const { return kazezygiskd::ConnectCompanion(id); }
 
-/* Zygisksu changed: Use cached prefetched dir fd when available, else kazezygiskd */
-int ZygiskModule::getModuleDir() const {
-    if (g_ctx != nullptr) {
-        auto it = g_ctx->prefetched_dir_fds.find(id);
-        if (it != g_ctx->prefetched_dir_fds.end() && it->second >= 0) {
-            return dup(it->second);
-        }
-    }
-    return kazezygiskd::GetModuleDir(id);
-}
+/* Zygisksu changed: Use own kazezygiskd */
+int ZygiskModule::getModuleDir() const { return kazezygiskd::GetModuleDir(id); }
 
 void ZygiskModule::setOption(zygisk::Option opt) {
     if (g_ctx == nullptr) return;
@@ -392,33 +385,16 @@ void ZygiskContext::fork_post() {
     sigmask(SIG_UNBLOCK, SIGCHLD);
 }
 
-/* Zygisksu changed: Load Vault-filtered module fds with per-boot opaque memfd alias */
+/* Zygisksu changed: Load module fds */
 void ZygiskContext::run_modules_pre() {
-    bool is_sys = (flags & SERVER_FORK_AND_SPECIALIZE) != 0;
-    uint32_t target_uid = is_sys ? 1000u : effective_uid;
-    kazezygiskd::ModuleList list;
-    if (modules_prefetched) {
-        list = std::move(prefetched_modules);
-        modules_prefetched = false;
-    } else {
-        list = kazezygiskd::ReadModulesForProcess(target_uid, is_sys);
-    }
-    if (!list.memfd_alias.empty()) {
-        module_memfd_alias = std::move(list.memfd_alias);
-        set_module_memfd_alias(module_memfd_alias.c_str());
-    }
-    const char *alias = module_memfd_alias.c_str();
-    for (auto &m : list.modules) {
+    auto ms = kazezygiskd::ReadModules();
+    auto size = ms.size();
+    for (size_t i = 0; i < size; i++) {
+        auto &m = ms[i];
         bool via_system = false;
-        if (m.dir_fd.get() >= 0) {
-            int fd_copy = fcntl(m.dir_fd.get(), F_DUPFD_CLOEXEC, 0);
-            if (fd_copy >= 0) {
-                prefetched_dir_fds[static_cast<int>(m.index)] = fd_copy;
-            }
-        }
-        if (void *handle = modloader::Dlopen(m.memfd, alias, &via_system);
+        if (void *handle = modloader::Dlopen(m.memfd, "zygisk-module", &via_system);
             void *entry = handle ? modloader::Dlsym(handle, "zygisk_module_entry") : nullptr) {
-            modules.emplace_back(static_cast<int>(m.index), handle, entry);
+            modules.emplace_back(i, handle, entry);
         }
     }
 
@@ -471,7 +447,7 @@ void ZygiskContext::run_modules_post() {
         // stale needle in spoof_virtual_maps but missed this call site. Custom-linker
         // modules are not in solist, so only scrub when something went through fallback.
         if (system_loaded > 0) {
-            clean_linker_trace(module_memfd_alias.c_str(), system_loaded, system_unloaded, true);
+            clean_linker_trace("zygisk-module", system_loaded, system_unloaded, true);
         }
         g_hook->should_spoof_maps =
             (flags & APP_SPECIALIZE) && (modules.size() - modules_unloaded) > 0;
@@ -504,14 +480,13 @@ void ZygiskContext::app_specialize_pre() {
     }
 
     if (!skip_kazezygiskd && info_flags == 0) info_flags = kazezygiskd::GetProcessFlags(uid);
-    effective_uid = uid;
 
-    // Hard Zygisk Vault isolation: apps marked hidden by Hideapps SU / Vault deny list
-    // (with no explicit per-module override) skip module loading completely without even
-    // connecting to the daemon socket or mapping any module memfd.
-    if ((info_flags & PROCESS_IS_VAULT_ISOLATED) != 0) {
-        LOGV("[%s] isolated by Zygisk Vault", process);
+    // Hideapps SU v3.1: completely isolate the app from Zygisk regardless of
+    // denylist_mode so it runs as if Zygisk were absent/disabled.
+    if ((info_flags & PROCESS_IS_HIDEAPP_ZYGISK_ISOLATED) != 0) {
+        LOGV("[%s] isolated from Zygisk by Hideapps SU v3.1", process);
         flags |= DO_REVERT_UNMOUNT | SKIP_MODULE_LOADING;
+        unsetenv("ZYGISK_ENABLED");
     }
 
     const int dl_mode = denylist_mode();
@@ -545,11 +520,6 @@ void ZygiskContext::app_specialize_post() {
         LOGI("current uid %d is manager!", args.app->uid);
         setenv("ZYGISK_ENABLED", "1", 1);
     }
-
-    for (auto &[_, fd] : prefetched_dir_fds) {
-        if (fd >= 0) close(fd);
-    }
-    prefetched_dir_fds.clear();
 
     // Cleanups
     env->ReleaseStringUTFChars(args.app->nice_name, process);
@@ -659,9 +629,8 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
     g_hook->anonymous_memory_enabled = is_anonymous_memory_enabled();
     flags |= APP_FORK_AND_SPECIALIZE;
 
-    // Fetch process flags (and prefetch Vault-filtered module fds) while still
-    // uid=0 / u:r:zygote:s0 in zygote64 so child apps never hit SELinux denials
-    // on cp64.sock after setuid()/setcontext().
+    // When clean_fork=1 (opt-in), fetch process flags while still uid=0 in zygote64
+    // so hidden/denylisted apps never need to touch cp64.sock after setuid().
     if (g_hook->clean_fork) {
         uid_t query_uid = args.app->uid;
         if (query_uid >= AID_ISOLATED_START && query_uid <= AID_ISOLATED_END &&
@@ -675,52 +644,18 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
                 env->ReleaseStringUTFChars(args.app->app_data_dir, data_dir);
             }
         }
-        effective_uid = query_uid;
         info_flags = kazezygiskd::GetProcessFlags(query_uid);
-
-        const int dl_mode = denylist_mode();
-        bool isolated = (info_flags & PROCESS_IS_VAULT_ISOLATED) != 0;
-        bool deny_skip = ((info_flags & UNMOUNT_MASK) == UNMOUNT_MASK && dl_mode == 1);
-        if (!isolated && !deny_skip) {
-            prefetched_modules = kazezygiskd::ReadModulesForProcess(query_uid, false);
-            modules_prefetched = true;
-            // Register prefetched memfds/dir_fds in fds_to_ignore so AOSP's
-            // FileDescriptorTable allows them across fork() into the child.
-            if (args.app->fds_to_ignore != nullptr && !prefetched_modules.modules.empty()) {
-                std::vector<jint> extra;
-                for (const auto &m : prefetched_modules.modules) {
-                    if (m.memfd.get() >= 0) extra.push_back(m.memfd.get());
-                    if (m.dir_fd.get() >= 0) extra.push_back(m.dir_fd.get());
-                }
-                if (!extra.empty()) {
-                    prev_fds_to_ignore = *args.app->fds_to_ignore;
-                    int old_len = prev_fds_to_ignore ? env->GetArrayLength(prev_fds_to_ignore) : 0;
-                    jintArray merged = env->NewIntArray(old_len + static_cast<int>(extra.size()));
-                    if (merged != nullptr) {
-                        if (prev_fds_to_ignore && old_len > 0) {
-                            jint *old_elems = env->GetIntArrayElements(prev_fds_to_ignore, nullptr);
-                            if (old_elems != nullptr) {
-                                env->SetIntArrayRegion(merged, 0, old_len, old_elems);
-                                env->ReleaseIntArrayElements(prev_fds_to_ignore, old_elems, JNI_ABORT);
-                            }
-                        }
-                        env->SetIntArrayRegion(merged, old_len, static_cast<int>(extra.size()), extra.data());
-                        *args.app->fds_to_ignore = merged;
-                        replaced_fds_to_ignore = true;
-                    }
-                }
-            }
-        }
     }
 
     if (g_hook->zygote_unmounted_times < 5 && g_hook->zygote_traces.size() == 0) {
-        if (info_flags == 0) {
-            info_flags = kazezygiskd::GetProcessFlags(args.app->uid);
-        }
+        // Use a local probe_flags when clean_fork=0 so an unresolved isolated AID
+        // never pollutes this->info_flags before app_specialize_pre() resolves st.st_uid.
+        uint32_t probe_flags =
+            g_hook->clean_fork ? info_flags : kazezygiskd::GetProcessFlags(args.app->uid);
 
-        g_hook->zygote_traces = check_zygote_traces(info_flags, g_hook->zygote_unmounted_times);
+        g_hook->zygote_traces = check_zygote_traces(probe_flags, g_hook->zygote_unmounted_times);
 
-        if (!abort_zygote_unmount(g_hook->zygote_traces, info_flags)) {
+        if (!abort_zygote_unmount(g_hook->zygote_traces, probe_flags)) {
             auto removal_predicate = [](const mount_info &trace) {
                 LOGV("unmounting %s (mnt_id: %u)", trace.target.c_str(), trace.id);
                 if (umount2(trace.target.c_str(), MNT_DETACH) == 0) {
@@ -756,15 +691,6 @@ void ZygiskContext::nativeForkAndSpecialize_post() {
         LOGV("post forkAndSpecialize [%s]", process);
         kazezygiskd::UnmapSharedMemory();
         app_specialize_post();
-    } else {
-        // Parent zygote64: immediately close all prefetched memfds/dir_fds.
-        prefetched_modules.modules.clear();
-        modules_prefetched = false;
-        if (args.app->fds_to_ignore != nullptr && replaced_fds_to_ignore) {
-            *args.app->fds_to_ignore = prev_fds_to_ignore;
-            prev_fds_to_ignore = nullptr;
-            replaced_fds_to_ignore = false;
-        }
     }
     fork_post();
 }

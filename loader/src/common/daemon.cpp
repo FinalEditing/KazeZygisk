@@ -210,47 +210,9 @@ std::vector<Module> ReadModules() {
     for (size_t i = 0; i < len; i++) {
         std::string name = socket_utils::read_string(fd);
         int module_fd = socket_utils::recv_fd(fd);
-        modules.emplace_back(name, module_fd, i);
+        modules.emplace_back(name, module_fd);
     }
     return modules;
-}
-
-ModuleList ReadModulesForProcess(uint32_t uid, bool is_system_server) {
-    ModuleList list;
-    list.memfd_alias = "zygisk-module";
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
-        PLOGE("ReadModulesForProcess");
-        return list;
-    }
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::ReadModulesForProcess) ||
-        !socket_utils::write_u32(fd, uid) ||
-        !socket_utils::write_u8(fd, is_system_server ? 1 : 0)) {
-        PLOGE("ReadModulesForProcess: write request");
-        return list;
-    }
-    std::string alias = socket_utils::read_string(fd);
-    if (!alias.empty()) {
-        list.memfd_alias = std::move(alias);
-    }
-    size_t len = socket_utils::read_usize(fd);
-    for (size_t i = 0; i < len; i++) {
-        uint32_t slot_index = socket_utils::read_u32(fd);
-        std::string name = socket_utils::read_string(fd);
-        int module_fd = socket_utils::recv_fd(fd);
-        int dir_fd = -1;
-        if (socket_utils::read_u8(fd) == 1) {
-            dir_fd = socket_utils::recv_fd(fd);
-        }
-        if (module_fd < 0) {
-            LOGE("ReadModulesForProcess: failed to receive fd for %s", name.c_str());
-            if (dir_fd >= 0) close(dir_fd);
-            continue;
-        }
-        list.modules.emplace_back(std::move(name), module_fd, static_cast<size_t>(slot_index),
-                                  dir_fd);
-    }
-    return list;
 }
 
 int ConnectCompanion(size_t index) {

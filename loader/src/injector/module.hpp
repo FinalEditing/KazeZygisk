@@ -5,7 +5,6 @@
 #include <bitset>
 #include <deque>
 #include <list>
-#include <map>
 #include <span>
 #include <utility>
 #include <vector>
@@ -152,14 +151,14 @@ enum : uint32_t {
     PROCESS_GRANTED_ROOT = zygisk::StateFlag::PROCESS_GRANTED_ROOT,
     PROCESS_ON_DENYLIST = zygisk::StateFlag::PROCESS_ON_DENYLIST,
 
-    PROCESS_IS_VAULT_ISOLATED = (1u << 26),
+    PROCESS_IS_HIDEAPP_ZYGISK_ISOLATED = (1u << 26),
     PROCESS_IS_MANAGER = (1u << 27),
     PROCESS_ROOT_IS_APATCH = (1u << 28),
     PROCESS_ROOT_IS_KSU = (1u << 29),
     PROCESS_ROOT_IS_MAGISK = (1u << 30),
 
-    PRIVATE_MASK = (PROCESS_IS_VAULT_ISOLATED | PROCESS_IS_MANAGER | PROCESS_ROOT_IS_APATCH |
-                    PROCESS_ROOT_IS_KSU | PROCESS_ROOT_IS_MAGISK),
+    PRIVATE_MASK = (PROCESS_IS_HIDEAPP_ZYGISK_ISOLATED | PROCESS_IS_MANAGER |
+                    PROCESS_ROOT_IS_APATCH | PROCESS_ROOT_IS_KSU | PROCESS_ROOT_IS_MAGISK),
     UNMOUNT_MASK = PROCESS_ON_DENYLIST
 };
 
@@ -272,13 +271,6 @@ struct ZygiskContext {
 
     const char *process;
     std::list<ZygiskModule> modules;
-    std::string module_memfd_alias = "zygisk-module";
-    uint32_t effective_uid = 0;
-    kazezygiskd::ModuleList prefetched_modules;
-    bool modules_prefetched = false;
-    jintArray prev_fds_to_ignore = nullptr;
-    bool replaced_fds_to_ignore = false;
-    std::map<int, int> prefetched_dir_fds;
 
     pid_t pid;
     uint32_t flags;
@@ -347,10 +339,8 @@ struct HookContext {
     jint MODIFIER_NATIVE = 0;
     jmethodID member_getModifiers = nullptr;
     std::vector<lsplt::MapInfo> cached_map_infos = {};
-    // Default ON: leave libandroid_runtime.so completely pristine (0 kB Private_Dirty,
-    // no duplicate backup VMA) inside zygote64 by capturing the real fork() PID from
-    // nativeFork* JNI hooks and unhooking strdup/property_get right after bootstrap.
-    bool clean_fork = true;
+    // Disabled by default (clean_fork=0). Set clean_fork=1 in config.prop to opt in.
+    bool clean_fork = false;
     std::vector<std::tuple<dev_t, ino_t, const char *, void **>> plt_backup;
     // Per-(library, symbol) stable backup slots for optional PLT hooks so
     // unhooked libraries are pruned cleanly and never break restore_plt_hook().

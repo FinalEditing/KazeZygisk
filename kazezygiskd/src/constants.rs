@@ -37,8 +37,6 @@ pub const MAX_LOG_LEVEL: LevelFilter = LevelFilter::Info;
 /// Named absolutely rather than resolved against the working directory, which a reinstall
 /// or hot install invalidates by renaming the live module directory away.
 pub const PATH_MODULES_DIR: &str = "/data/adb/modules";
-/// Isolated Vault payload root maintained by `ksud`.
-pub const PATH_VAULT_SLOTS_DIR: &str = "/data/adb/ksu/.zvlt/slots";
 
 // --- IPC Constants ---
 // These are magic numbers used in communication with the controller.
@@ -72,9 +70,6 @@ pub enum DaemonSocketAction {
     /// Rebuild the module snapshot from disk and acknowledge with 1 (ok) or 0 (kept the
     /// previous snapshot). Must stay last to match `SocketAction` in `daemon.hpp`.
     RefreshModules,
-    /// Filtered module fetch carrying the caller's effective UID, system_server flag,
-    /// original snapshot indices, and the per-boot neutral memfd alias.
-    ReadModulesForProcess,
 }
 
 bitflags! {
@@ -84,9 +79,9 @@ bitflags! {
         const PROCESS_GRANTED_ROOT = 1 << 0;
         /// The process is on the denylist and module mounts should be hidden.
         const PROCESS_ON_DENYLIST = 1 << 1;
-        /// The process is isolated by Zygisk Vault (Hideapps SU / deny list) and must
-        /// not load Zygisk modules unless explicitly overridden by a module policy.
-        const PROCESS_IS_VAULT_ISOLATED = 1 << 26;
+        /// The process is isolated from Zygisk by Hideapps SU v3.1 (in-kernel
+        /// `KSU_HIDEAPP_FLAG_ZYGISK_ISOLATE`) and must behave as if Zygisk is absent.
+        const PROCESS_IS_HIDEAPP_ZYGISK_ISOLATED = 1 << 26;
         /// The process is the root manager application itself.
         const PROCESS_IS_MANAGER = 1 << 27;
         /// The active root solution is APatch.
